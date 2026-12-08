@@ -1,0 +1,39 @@
+name: Arsip Bulanan Rudal Penceng
+on:
+  schedule:
+    - cron: '0 5,17 * * *'
+  workflow_dispatch:
+jobs:
+  arsip:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Simpan rangkuman war ke arsip permanen
+        env:
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          SUPABASE_URL: https://taffistnkxpbutvwxeyo.supabase.co
+        run: |
+          node - <<'EOF'
+          if (!process.env.SUPABASE_SECRET_KEY) { console.error('Secret SUPABASE_SECRET_KEY belum diisi.'); process.exit(1); }
+          const REST = process.env.SUPABASE_URL + '/rest/v1/';
+          const H = { apikey: process.env.SUPABASE_SECRET_KEY, 'Content-Type': 'application/json' };
+          const fail = (msg, extra) => { console.error(msg, extra || ''); process.exit(1); };
+          const page = async (q) => { const out = []; for (let o = 0; ; o += 1000) { const r = await fetch(REST + q + '&limit=1000&offset=' + o, { headers: H }); if (!r.ok) fail('Baca Supabase gagal:', r.status + ' ' + await r.text()); const j = await r.json(); out.push(...j); if (j.length < 1000) return out; } };
+          (async () => {
+            const mem = await page('coc_members?select=id,tag,name&order=id');
+            const by = Object.fromEntries(mem.map(m => [m.id, m]));
+            const atk = await page('coc_attacks?select=id,war_date,member_id,stars,percent,durasi&jenis=neq.cwl&war_date=not.is.null&order=id');
+            const per = await page('coc_peserta?select=id,war_date,member_id,maks,dipakai,selesai,akhir,diperbarui&jenis=neq.cwl&order=id');
+            const g = new Map();
+            const get = (d, id) => { const m = by[id]; if (!m) return null; const k = d + '|' + m.tag; if (!g.has(k)) g.set(k, { war_date: d, tag: m.tag, nama: m.name, n: 0, bintang: 0, tiga: 0, persen: 0, durasi: 0, dur_n: 0, maks: null, dipakai: null, selesai: false }); return g.get(k); };
+            for (const a of atk) { const r = get(a.war_date, a.member_id); if (!r) continue; r.n++; r.bintang += a.stars; if (a.stars === 3) r.tiga++; r.persen += a.percent || 0; if (a.durasi != null) { r.durasi += a.durasi; r.dur_n++; } }
+            const now = Date.now(), TOL = 30 * 60e3;
+            for (const p of per) { const r = get(p.war_date, p.member_id); if (!r) continue; const ak = p.akhir ? Date.parse(p.akhir) : null, up = p.diperbarui ? Date.parse(p.diperbarui) : null; r.maks = p.maks; r.dipakai = p.dipakai; r.selesai = !!p.selesai || !!(ak && now > ak && up && up >= ak - TOL); }
+            const rows = [...g.values()].map(r => ({ ...r, diperbarui: new Date().toISOString() }));
+            if (!rows.length) { console.log('Tidak ada data untuk diarsipkan.'); return; }
+            for (let i = 0; i < rows.length; i += 500) {
+              const p = await fetch(REST + 'coc_arsip?on_conflict=war_date,tag', { method: 'POST', headers: { ...H, Prefer: 'resolution=merge-duplicates,return=minimal' }, body: JSON.stringify(rows.slice(i, i + 500)) });
+              if (!p.ok) fail('Simpan arsip gagal (sudah menjalankan SQL tabel coc_arsip?):', p.status + ' ' + await p.text());
+            }
+            console.log('Selesai. Baris arsip diperbarui: ' + rows.length + ' (' + new Set(rows.map(r => r.war_date)).size + ' tanggal war)');
+          })().catch(e => fail(e));
+          EOF
